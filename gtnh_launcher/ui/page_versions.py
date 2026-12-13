@@ -339,7 +339,7 @@ class UpdateTab(ttk.Frame):
             self.mods_count.config(text=f"({len(self.selected_mods)})")
             self._choose_mods()
 
-        self.app.run_bg(lambda: detect_user_mods(src.path, known_versions, src.version, v, variant), done)
+        self.app.run_bg(lambda: detect_user_mods(src.path, known_versions, src.version, v, variant, src.variant), done)
 
     def _choose_mods(self) -> None:
         if not self.extra_mods:

@@ -128,6 +128,9 @@ def gtnh_instance(tmp_path) -> Path:
     return write_gtnh_instance(tmp_path / "instances")
 
 
+REQUESTS: list[tuple[str, str]] = []  # (path, Range header) of every request the test server received
+
+
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     """Static files with HTTP Range support (needed to list a remote zip without downloading it)."""
 
@@ -135,6 +138,7 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        REQUESTS.append((self.path, self.headers.get("Range") or ""))
         path = Path(self.translate_path(self.path))
         if not path.is_file():
             self.send_error(404)
@@ -146,7 +150,10 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
             start = int(m.group(1))
             end = int(m.group(2)) if m.group(2) else len(data) - 1
             if start >= len(data):
-                self.send_error(416)
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(data)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             end = min(end, len(data) - 1)
             chunk = data[start : end + 1]
@@ -163,6 +170,7 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
 @pytest.fixture
 def http_server(tmp_path):
     """Serve a directory over HTTP on a random port: yields (root_dir, base_url)."""
+    REQUESTS.clear()
     root = tmp_path / "www"
     root.mkdir()
     handler = functools.partial(RangeHandler, directory=str(root))

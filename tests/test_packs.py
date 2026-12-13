@@ -11,10 +11,11 @@ from pathlib import Path
 import pytest
 
 from gtnh_launcher import instances, javas, launcher, paths
+from gtnh_launcher.archive import extract_zip
 from gtnh_launcher.cfg import read_cfg, update_cfg
 from gtnh_launcher.packlist import remote_mod_files
 from gtnh_launcher.update import MigrationOptions, detect_user_mods, find_user_mods, update_instance
-from gtnh_launcher.util import LauncherError, Reporter
+from gtnh_launcher.util import Cancelled, LauncherError, Reporter
 from gtnh_launcher.versions import fetch_versions, parse_daily_releases, parse_manifest, upgrade_skips_major
 
 from conftest import FIXTURES, make_pack
@@ -96,10 +97,11 @@ def test_mojang_runtime_install(http_server, tmp_path):
     root, base = http_server
     blob = b"#!/bin/sh\necho hi\n"
     (root / "java.bin").write_bytes(blob)
+    exe_name = javas.java_exe_name()  # a Windows runtime ships bin/javaw.exe, not bin/java
     manifest = {"files": {
         "bin": {"type": "directory"},
-        "bin/java": {"type": "file", "executable": True,
-                     "downloads": {"raw": {"url": f"{base}/java.bin", "sha1": hashlib.sha1(blob).hexdigest(), "size": len(blob)}}},
+        f"bin/{exe_name}": {"type": "file", "executable": True,
+                            "downloads": {"raw": {"url": f"{base}/java.bin", "sha1": hashlib.sha1(blob).hexdigest(), "size": len(blob)}}},
     }}  # fmt: skip
     (root / "manifest.json").write_text(json.dumps(manifest))
     build = javas.JavaBuild(vendor="mojang", major=25, version="25.0.1", name="java-runtime-epsilon",
@@ -221,6 +223,56 @@ def test_find_user_mods_without_stock_list_returns_everything(tmp_path):
     assert find_user_mods(tmp_path / ".minecraft", None) == ["a-1.jar"]
 
 
+def _two_instances(versions):
+    old_v = next(v for v in versions if v.id == "2.8.0")
+    new_v = next(v for v in versions if v.id == "2.9.0")
+    return instances.install_instance(old_v, "modern", "GT New Horizons 2.8.0", Reporter()), new_v
+
+
+def test_user_mods_are_not_guessed_when_the_old_packs_mod_list_is_unreadable(pack_server, http_server):
+    old, new_v = _two_instances(pack_server)
+    (old.game_dir / "mods" / "worldedit-1.2.jar").write_text("we")
+    (http_server[0] / "Multi_mc_downloads" / "2.8.0.zip").unlink()  # the old pack can no longer be listed
+    mods, known = detect_user_mods(old.path, pack_server, "2.8.0", new_v, "modern")
+    # Judging by the new pack alone would call every mod of the old version "yours": offer them all instead
+    assert not known and {"worldedit-1.2.jar", "oldmod-1.0.jar"} <= set(mods)
+
+
+def test_the_old_packs_stock_list_comes_from_the_variant_it_was_installed_with(pack_server, http_server):
+    old, new_v = _two_instances(pack_server)
+    make_pack(http_server[0] / "Multi_mc_downloads" / "2.8.0_8.zip", "2.8.0", ["gregtech-5.09.1.jar", "java8only-1.0.jar"], modern=False)
+    (old.game_dir / "mods" / "java8only-1.0.jar").write_text("")
+    (old.game_dir / "mods" / "worldedit-1.2.jar").write_text("")
+    mods, known = detect_user_mods(old.path, pack_server, "2.8.0", new_v, "modern", old_variant="java8")
+    assert known and "java8only-1.0.jar" not in mods and "worldedit-1.2.jar" in mods
+
+
+def test_cancelling_the_migration_removes_the_new_instance_and_keeps_the_old_one(pack_server):
+    old, new_v = _two_instances(pack_server)
+    for n in range(3):
+        (old.game_dir / "saves" / "W").mkdir(parents=True, exist_ok=True)
+        (old.game_dir / "saves" / "W" / f"r{n}.mca").write_text("region")
+    reporter = Reporter(progress=lambda label, frac: frac and "Migrating" in label and reporter.cancel_event.set())
+    with pytest.raises(Cancelled):
+        update_instance(old.path, new_v, "modern", "GT New Horizons 2.9.0", MigrationOptions(), reporter)
+    assert [i.id for i in instances.list_instances()] == [old.id]  # no half-migrated copy is left behind
+    assert len(list((old.game_dir / "saves" / "W").iterdir())) == 3
+
+
+def test_world_folders_that_are_symbolic_links_are_copied_as_real_folders(pack_server, tmp_path):
+    if sys.platform.startswith("win"):
+        pytest.skip("creating symbolic links needs a privilege on Windows")
+    old, new_v = _two_instances(pack_server)
+    elsewhere = tmp_path / "big-disk" / "worlds"
+    (elsewhere / "W").mkdir(parents=True)
+    (elsewhere / "W" / "level.dat").write_text("world")
+    (elsewhere / "W" / "loop").symlink_to(elsewhere)  # a link back to its own parent must not run forever
+    (old.game_dir / "saves").symlink_to(elsewhere, target_is_directory=True)
+    new = update_instance(old.path, new_v, "modern", "GT New Horizons 2.9.0", MigrationOptions(), Reporter())
+    copied = new.game_dir / "saves" / "W" / "level.dat"
+    assert copied.read_text() == "world" and not copied.parent.is_symlink() and not (new.game_dir / "saves").is_symlink()
+
+
 def test_a_zip_that_is_not_a_pack_is_rejected(tmp_path):
     import zipfile
 
@@ -230,3 +282,29 @@ def test_a_zip_that_is_not_a_pack_is_rejected(tmp_path):
     with pytest.raises(LauncherError):
         instances.install_from_zip(bad, "X", Reporter())
     assert not list(paths.instances_dir().iterdir())
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="zip symbolic links are only applied on POSIX")
+def test_a_zip_symlink_cannot_point_outside_the_folder_it_is_extracted_to(tmp_path):
+    import zipfile
+
+    def link(name):
+        info = zipfile.ZipInfo(name)
+        info.create_system = 3
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        return info
+
+    inside = tmp_path / "inside.zip"
+    with zipfile.ZipFile(inside, "w") as zf:
+        zf.writestr("pack/mods/a.jar", "x")
+        zf.writestr(link("pack/mods-link"), "mods")
+    extract_zip(inside, tmp_path / "ok", Reporter(), prefix="pack")
+    assert (tmp_path / "ok" / "mods-link").is_symlink() and (tmp_path / "ok" / "mods-link" / "a.jar").read_text() == "x"
+
+    outside = tmp_path / "outside.zip"
+    with zipfile.ZipFile(outside, "w") as zf:
+        zf.writestr(link("pack/saves"), "../../elsewhere")  # a later entry could then be written through the link
+        zf.writestr("pack/saves/level.dat", "x")
+    with pytest.raises(LauncherError, match="Unsafe symlink"):
+        extract_zip(outside, tmp_path / "bad", Reporter(), prefix="pack")
+    assert not (tmp_path / "bad" / "saves").is_symlink() and not (tmp_path / "elsewhere").exists()

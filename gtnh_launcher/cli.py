@@ -149,7 +149,9 @@ def cmd_update(args: argparse.Namespace) -> int:
         raise LauncherError(bi(f"Bilinmeyen --optional değerleri: {sorted(unknown)}", f"Unknown --optional values: {sorted(unknown)}"))
     extra: list[str] = []
     if args.extra_mods:
-        mods, known = detect_user_mods(source, fetch_versions(), old, version, variant)
+        current = instances.read_instance(source)
+        old_variant = current.variant if current else instances.detect_variant(source)
+        mods, known = detect_user_mods(source, fetch_versions(), old, version, variant, old_variant)
         if known:
             extra = mods
         else:

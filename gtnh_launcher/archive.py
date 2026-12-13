@@ -74,6 +74,9 @@ def extract_zip(zip_path: Path, dest: Path, reporter: Reporter, prefix: Optional
             target.parent.mkdir(parents=True, exist_ok=True)
             if stat.S_ISLNK(mode) and os.name != "nt":
                 link_to = zf.read(info).decode()
+                root, resolved = dest.resolve(), (target.parent / link_to).resolve()
+                if resolved != root and root not in resolved.parents:  # a link pointing outside could redirect later writes
+                    raise LauncherError(f"Güvensiz sembolik bağlantı / Unsafe symlink: {rel} -> {link_to}")
                 if target.is_symlink() or target.exists():
                     target.unlink()
                 os.symlink(link_to, target)

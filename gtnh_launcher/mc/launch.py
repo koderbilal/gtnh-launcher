@@ -11,7 +11,7 @@ import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from .. import paths
 from ..i18n import bi
@@ -20,8 +20,8 @@ from .assets import AssetsResult
 from .library import Library, RuntimeContext
 from .profile import LaunchProfile
 
-_ARG_RE = re.compile(r'"([^"]*)"|(\S+)')
 _VAR_RE = re.compile(r"\$\{(\w+)\}")
+MIN_SECRET_LENGTH = 8  # shorter values (such as the offline "0" token) would blank out ordinary text
 
 
 @dataclass
@@ -46,6 +46,15 @@ class GameSettings:
     server_port: int = 25565
 
 
+def redact(text: str, secrets: Sequence[str]) -> str:
+    """Replace every known secret (access token, session id) in `text`. Minecraft 1.7.10 itself prints its session
+    id ("token:<access token>:<uuid>") into its log, so game output has to go through this too."""
+    for secret in sorted(secrets, key=len, reverse=True):
+        if len(secret) >= MIN_SECRET_LENGTH and secret in text:
+            text = text.replace(secret, "<hidden>")
+    return text
+
+
 @dataclass
 class LaunchCommand:
     args: list[str]
@@ -53,10 +62,11 @@ class LaunchCommand:
     env: dict[str, str]
     natives_dir: Path
     classpath: list[Path] = field(default_factory=list)
+    secrets: list[str] = field(default_factory=list)  # must never reach the screen or a log file
 
     def describe(self) -> str:
         """The command line for the log, with secrets hidden."""
-        shown = list(self.args)
+        shown = [redact(a, self.secrets) for a in self.args]
         for i, a in enumerate(shown[:-1]):
             if a in ("--accessToken", "--session"):
                 shown[i + 1] = "<hidden>"
@@ -64,8 +74,25 @@ class LaunchCommand:
 
 
 def split_args(text: str) -> list[str]:
-    """Split user-typed arguments on spaces; double quotes group words (no escape processing, Windows-friendly)."""
-    return [m.group(1) if m.group(1) is not None else m.group(2) for m in _ARG_RE.finditer(text or "")]
+    """Split a command line into arguments: spaces separate them and double quotes group words, also in the middle
+    of a word (-Dpath="C:\\Program Files\\x"). Backslashes stay literal so Windows paths survive."""
+    args: list[str] = []
+    current: list[str] = []
+    in_quotes = started = False  # `started` tells an empty quoted argument ("") from no argument at all
+    for ch in text or "":
+        if ch == '"':
+            in_quotes = not in_quotes
+            started = True
+        elif ch.isspace() and not in_quotes:
+            if started:
+                args.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(ch)
+            started = True
+    if started:
+        args.append("".join(current))
+    return args
 
 
 def replace_vars(token: str, variables: dict[str, str]) -> str:
@@ -187,7 +214,7 @@ def build_command(
         "clientid": "",
         "auth_xuid": "",
     }
-    game: list[str] = profile.minecraft_arguments.split()
+    game: list[str] = split_args(profile.minecraft_arguments)
     for tweaker in profile.tweakers:
         game += ["--tweakClass", tweaker]
     if settings.fullscreen:
@@ -199,7 +226,8 @@ def build_command(
     args += [replace_vars(a, variables) for a in game]
 
     env = dict(os.environ)
-    return LaunchCommand(args=args, cwd=game_dir, env=env, natives_dir=natives_dir, classpath=classpath)
+    secrets = [session.access_token, f"token:{session.access_token}:{session.uuid}"]
+    return LaunchCommand(args=args, cwd=game_dir, env=env, natives_dir=natives_dir, classpath=classpath, secrets=secrets)
 
 
 class GameProcess:
@@ -244,17 +272,27 @@ class GameProcess:
                 log = open(self._log_file, "w", encoding="utf-8", errors="replace")
         except OSError:
             log = None
+        secrets = self.command.secrets
         try:
             for raw in iter(self.process.stdout.readline, b""):
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                if log:
-                    log.write(line + "\n")
-                    log.flush()
-                self._on_line(line)
+                line = redact(raw.decode("utf-8", errors="replace").rstrip("\r\n"), secrets)
+                if log is not None:
+                    try:
+                        log.write(line + "\n")
+                        log.flush()
+                    except (OSError, ValueError):
+                        log = None  # disk full or file gone: stop logging but keep reading
+                try:
+                    self._on_line(line)
+                except Exception:  # noqa: BLE001 - a faulty sink must not stop the reading
+                    pass  # if we stopped draining the pipe, the game would block as soon as it fills up
         finally:
             code = self.process.wait()
-            if log:
-                log.close()
+            if log is not None:
+                try:
+                    log.close()
+                except OSError:
+                    pass
             self._on_exit(code)
 
     def stop(self) -> None:

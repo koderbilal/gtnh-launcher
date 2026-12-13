@@ -181,3 +181,19 @@ def test_console_shows_game_output_live(app):
     app.show_home()
     app.log("after leaving")
     assert "after leaving" not in page.text.get("1.0", "end")  # the page stops listening when hidden
+
+
+def test_one_failing_callback_does_not_stop_the_event_loop(app):
+    errors = []
+    app.root.report_callback_exception = lambda _exc, value, _tb: errors.append(str(value))  # type: ignore[assignment]
+
+    def broken(_result, _error):
+        raise RuntimeError("callback bug")
+
+    done = []
+    app.run_bg(lambda: 1, broken)
+    app.run_bg(lambda: 2, lambda result, _error: done.append(result))
+    assert pump(app, 5, until=lambda: done == [2])  # an event queued behind the broken one is still handled
+    assert errors == ["callback bug"]
+    app.run_bg(lambda: 3, lambda result, _error: done.append(result))
+    assert pump(app, 5, until=lambda: done == [2, 3])  # and the loop keeps running afterwards

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -112,7 +113,7 @@ def fetch_bytes(url: str, timeout: float = 30, retries: int = 3, headers: Option
             last = e
             if e.code in (400, 401, 403, 404):
                 break
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
             last = e
         time.sleep(1.5 * (attempt + 1))
     raise LauncherError(bi(f"İstek başarısız: {url} ({last})", f"Request failed: {url} ({last})"))
@@ -183,8 +184,8 @@ def download_file(
     last: Optional[Exception] = None
     for attempt in range(retries):
         reporter.check_cancel()
+        have = part.stat().st_size if part.exists() else 0
         try:
-            have = part.stat().st_size if part.exists() else 0
             headers = {"Range": f"bytes={have}-"} if have else {}
             with urlopen(_request(url, headers), timeout=30) as resp:
                 status = getattr(resp, "status", 200)
@@ -204,14 +205,21 @@ def download_file(
                         out.write(chunk)
                         done += len(chunk)
                         reporter.progress(label, done / total if total else None)
+            if total and done != total:
+                raise ConnectionError(f"incomplete download ({done} of {total} bytes)")
             break
         except urllib.error.HTTPError as e:
-            if e.code == 416 and part.exists():  # range past EOF: file already complete
-                break
+            if e.code == 416 and have:
+                # Range not satisfiable: the partial file is complete only if the server says it has exactly that size
+                if e.headers.get("Content-Range", "").rpartition("/")[2] == str(have):
+                    break
+                part.unlink(missing_ok=True)  # the remote file changed: start over
+                last = e
+                continue
             last = e
             if e.code in (403, 404):
                 raise LauncherError(bi(f"Dosya bulunamadı: {url} (HTTP {e.code})", f"Not found: {url} (HTTP {e.code})"))
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
             last = e
         time.sleep(2 * (attempt + 1))
     else:
@@ -232,14 +240,61 @@ class DownloadJob:
     size: Optional[int] = None
 
 
-def _already_there(job: DownloadJob) -> bool:
-    try:
-        st = job.dest.stat()
-    except OSError:
-        return False
-    if job.size is not None:
-        return st.st_size == job.size
-    return st.st_size > 0
+class VerifiedFiles:
+    """Remembers which files were already checked against their SHA-1 (by size and modification time), so a
+    launch does not re-hash hundreds of megabytes every time but a damaged or replaced file is still caught."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        data = read_json(path, {})
+        self._data: dict[str, list[int]] = data if isinstance(data, dict) else {}
+        self._dirty = False
+
+    @staticmethod
+    def _key(job: DownloadJob) -> str:
+        return os.path.normcase(str(job.dest))
+
+    def is_good(self, job: DownloadJob) -> bool:
+        try:
+            st = job.dest.stat()
+        except OSError:
+            return False
+        if job.size is not None and st.st_size != job.size:
+            return False
+        if not job.sha1:
+            return st.st_size > 0  # nothing to verify against
+        stamp = [st.st_size, st.st_mtime_ns]
+        with self._lock:
+            if self._data.get(self._key(job)) == stamp:
+                return True
+        try:
+            good = hash_file(job.dest, "sha1") == job.sha1.lower()
+        except OSError:
+            return False
+        if good:
+            with self._lock:
+                self._data[self._key(job)] = stamp
+                self._dirty = True
+        return good
+
+    def add(self, job: DownloadJob) -> None:
+        try:
+            st = job.dest.stat()
+        except OSError:
+            return
+        with self._lock:
+            self._data[self._key(job)] = [st.st_size, st.st_mtime_ns]
+            self._dirty = True
+
+    def save(self) -> None:
+        with self._lock:
+            if self._dirty:
+                self._dirty = False
+                try:
+                    atomic_write_json(self.path, self._data)
+                except OSError:
+                    pass
 
 
 def _download_one(job: DownloadJob, reporter: Reporter, on_bytes: Callable[[int], None], retries: int = 4) -> None:
@@ -263,13 +318,15 @@ def _download_one(job: DownloadJob, reporter: Reporter, on_bytes: Callable[[int]
                     on_bytes(len(chunk))
             if job.sha1 and sha1.hexdigest() != job.sha1.lower():
                 raise LauncherError(bi(f"Sağlama toplamı uyuşmuyor: {job.url}", f"Checksum mismatch: {job.url}"))
+            if not job.sha1 and job.size is not None and counted != job.size:
+                raise LauncherError(bi(f"Dosya boyutu uyuşmuyor: {job.url}", f"Size mismatch: {job.url}"))
             replace_file(part, job.dest)
             return
         except urllib.error.HTTPError as e:
             last = e
             if e.code in (403, 404):
                 break
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, LauncherError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, LauncherError, http.client.HTTPException) as e:
             last = e
         on_bytes(-counted)  # the attempt failed: take its bytes back so the progress bar stays honest
         part.unlink(missing_ok=True)
@@ -277,9 +334,27 @@ def _download_one(job: DownloadJob, reporter: Reporter, on_bytes: Callable[[int]
     raise LauncherError(bi(f"İndirme başarısız: {job.url} ({last})", f"Download failed: {job.url} ({last})"))
 
 
-def download_many(jobs: Iterable[DownloadJob], reporter: Reporter, label: str = "", workers: int = 12) -> int:
-    """Download several files in parallel (skipping the ones already present). Returns the number fetched."""
-    todo = [j for j in jobs if not _already_there(j)]
+def download_many(
+    jobs: Iterable[DownloadJob],
+    reporter: Reporter,
+    label: str = "",
+    workers: int = 12,
+    verified: Optional[VerifiedFiles] = None,
+) -> int:
+    """Download several files in parallel, skipping those already present and intact. Returns how many were fetched."""
+    unique: dict[str, DownloadJob] = {}
+    for job in jobs:  # the same file can be listed more than once (identical game assets): fetch it once
+        unique.setdefault(os.path.normcase(str(job.dest)), job)
+    if verified is None:
+        from . import paths
+
+        verified = VerifiedFiles(paths.meta_dir() / "verified.json")
+    todo = []
+    for job in unique.values():
+        reporter.check_cancel()
+        if not verified.is_good(job):
+            todo.append(job)
+    verified.save()
     if not todo:
         return 0
     total = sum(j.size or 0 for j in todo)
@@ -300,18 +375,22 @@ def download_many(jobs: Iterable[DownloadJob], reporter: Reporter, label: str = 
 
     def run(job: DownloadJob) -> None:
         _download_one(job, reporter, on_bytes)
+        verified.add(job)
         with lock:
             finished[0] += 1
 
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
-        futures = [pool.submit(run, j) for j in todo]
-        try:
-            for f in futures:
-                f.result()
-        except BaseException:
-            for f in futures:
-                f.cancel()
-            raise
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(todo)))) as pool:
+            futures = [pool.submit(run, j) for j in todo]
+            try:
+                for f in futures:
+                    f.result()
+            except BaseException:
+                for f in futures:
+                    f.cancel()
+                raise
+    finally:
+        verified.save()
     reporter.progress(label, 1.0)
     return len(todo)
 
@@ -338,13 +417,32 @@ def replace_file(src: Path, dst: Path, attempts: int = 6) -> None:
 
 
 def atomic_write_text(path: Path, text: str, private: bool = False) -> None:
-    """Write via a temp file + rename so a crash never leaves a half-written file."""
+    """Write via a temp file + rename so a crash never leaves a half-written file. `private` files (tokens) are
+    created readable by their owner only, from the start: there is no moment when others could read them."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
     if private and os.name != "nt":
-        tmp.chmod(0o600)
+        tmp.unlink(missing_ok=True)  # an older temp file could carry looser permissions
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        tmp.write_text(text, encoding="utf-8")
     replace_file(tmp, path)
+
+
+def safe_join(root: Path, relative: str) -> Path:
+    """`root / relative`, refusing absolute paths, drive letters and `..` that would leave `root`.
+
+    File names inside downloaded metadata and archives are untrusted: this keeps a crafted one from reaching
+    outside the folder the launcher manages."""
+    base = Path(root)
+    candidate = base / relative
+    resolved_base = base.resolve()
+    resolved = candidate.resolve()
+    if resolved != resolved_base and resolved_base not in resolved.parents:
+        raise LauncherError(bi(f"Güvensiz dosya yolu: {relative}", f"Unsafe file path: {relative}"))
+    return candidate
 
 
 def atomic_write_json(path: Path, data: Any, private: bool = False) -> None:

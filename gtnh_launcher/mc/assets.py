@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,10 +10,11 @@ from typing import Optional
 
 from .. import paths
 from ..i18n import bi
-from ..util import DownloadJob, LauncherError, Reporter, download_file, download_many, hash_file, read_json
+from ..util import DownloadJob, LauncherError, Reporter, download_file, download_many, hash_file, read_json, safe_join
 from .profile import AssetIndexInfo
 
 RESOURCES_URL = "https://resources.download.minecraft.net/"
+_HASH_RE = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass
@@ -22,7 +24,7 @@ class AssetsResult:
 
 
 def _index_path(index_id: str) -> Path:
-    return paths.assets_dir() / "indexes" / f"{index_id}.json"
+    return safe_join(paths.assets_dir() / "indexes", f"{index_id}.json")
 
 
 def ensure_index(info: AssetIndexInfo, reporter: Reporter) -> dict:
@@ -43,24 +45,26 @@ def ensure_index(info: AssetIndexInfo, reporter: Reporter) -> dict:
 
 
 def object_path(file_hash: str) -> Path:
+    file_hash = file_hash.lower()
+    if not _HASH_RE.fullmatch(file_hash):  # the index is downloaded data: a hash is exactly 40 hex digits
+        raise LauncherError(bi(f"Geçersiz varlık özeti: {file_hash[:60]!r}", f"Invalid asset hash: {file_hash[:60]!r}"))
     return paths.assets_dir() / "objects" / file_hash[:2] / file_hash
 
 
 def ensure_assets(info: AssetIndexInfo, reporter: Reporter, game_dir: Optional[Path] = None) -> AssetsResult:
     index = ensure_index(info, reporter)
     objects: dict[str, dict] = index["objects"]
-    jobs = []
+    jobs: dict[str, DownloadJob] = {}
     for meta in objects.values():
-        file_hash = str(meta["hash"])
-        jobs.append(
-            DownloadJob(
+        file_hash = str(meta["hash"]).lower()
+        if file_hash not in jobs:  # many names share one object (identical sounds): download each object once
+            jobs[file_hash] = DownloadJob(
                 url=f"{RESOURCES_URL}{file_hash[:2]}/{file_hash}",
                 dest=object_path(file_hash),
                 sha1=file_hash,
                 size=int(meta.get("size") or 0) or None,
             )
-        )
-    fetched = download_many(jobs, reporter, label=bi("Oyun varlıkları", "Game assets"))
+    fetched = download_many(list(jobs.values()), reporter, label=bi("Oyun varlıkları", "Game assets"))
     if fetched:
         reporter.log(bi(f"{fetched} varlık indirildi", f"Downloaded {fetched} assets"))
 
@@ -68,7 +72,7 @@ def ensure_assets(info: AssetIndexInfo, reporter: Reporter, game_dir: Optional[P
     result = AssetsResult(root=root, game_assets=root)
     target: Optional[Path] = None
     if index.get("virtual"):
-        target = root / "virtual" / info.id
+        target = safe_join(root / "virtual", info.id)
     elif index.get("map_to_resources") and game_dir is not None:
         target = game_dir / "resources"
     if target is not None:
@@ -80,10 +84,8 @@ def ensure_assets(info: AssetIndexInfo, reporter: Reporter, game_dir: Optional[P
 def _reconstruct(objects: dict[str, dict], target: Path) -> None:
     """Old clients read assets by their original names; copy the hashed objects there."""
     for name, meta in objects.items():
-        if name.startswith(("/", "\\")) or ".." in Path(name).parts:
-            continue  # never write outside the target folder
+        dst = safe_join(target, name)  # names come from the downloaded index: they must stay inside `target`
         src = object_path(str(meta["hash"]))
-        dst = target / name
         if not src.is_file() or (dst.is_file() and dst.stat().st_size == src.stat().st_size):
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)

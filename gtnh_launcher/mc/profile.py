@@ -11,10 +11,11 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import quote
 
 from .. import paths
 from ..i18n import bi
-from ..util import LauncherError, atomic_write_json, fetch_json, read_json
+from ..util import LauncherError, atomic_write_json, fetch_json, read_json, safe_join
 from .library import Library, RuntimeContext
 from .version import compare_versions
 
@@ -114,14 +115,14 @@ class LaunchProfile:
         rel = lib.rel_path(ctx)
         if lib.is_local():
             return instance_dir / "libraries" / Path(rel).name
-        return paths.libraries_dir() / rel
+        return safe_join(paths.libraries_dir(), rel)  # `rel` comes from downloaded metadata: never trust it blindly
 
     def classpath(self, instance_dir: Path, ctx: RuntimeContext) -> list[Path]:
-        """Libraries first, the Minecraft jar last (as MultiMC orders it)."""
+        """Libraries first, the Minecraft jar last (as MultiMC orders it). Maven files are downloaded but, like in
+        Prism, not put on the classpath."""
         files = [self.library_path(lib, instance_dir, ctx) for lib in self.libraries]
         if self.main_jar:
             files.append(self.library_path(self.main_jar, instance_dir, ctx))
-        files += [self.library_path(lib, instance_dir, ctx) for lib in self.maven_files]
         seen: set[str] = set()
         unique = []
         for f in files:
@@ -157,12 +158,13 @@ def read_pack(instance_dir: Path) -> list[dict]:
 def fetch_meta(uid: str, version: str, fetch: Callable[[str], object] = fetch_json) -> dict:
     """Component file from the Prism meta server, cached on disk."""
     base = os.environ.get("GTNH_META_URL") or META_URL
-    cached = paths.meta_dir() / uid / f"{version}.json"
+    # uid and version come from the pack's mmc-pack.json: they must stay plain names, never paths
+    cached = safe_join(paths.meta_dir(), f"{uid}/{version}.json")
     data = read_json(cached, None)
     if isinstance(data, dict):
         return data
     try:
-        data = fetch(f"{base}/{uid}/{version}.json")
+        data = fetch(f"{base}/{quote(uid, safe='')}/{quote(version, safe='')}.json")
     except LauncherError as e:
         raise LauncherError(
             bi(

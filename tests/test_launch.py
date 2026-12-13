@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import zipfile
 from pathlib import Path
@@ -17,7 +18,17 @@ from gtnh_launcher import launcher, paths
 from gtnh_launcher.instances import read_instance
 from gtnh_launcher.mc import assets as assets_mod
 from gtnh_launcher.mc.assets import AssetsResult
-from gtnh_launcher.mc.launch import GameSettings, Session, build_command, extract_natives, replace_vars, split_args
+from gtnh_launcher.mc.launch import (
+    GameProcess,
+    GameSettings,
+    LaunchCommand,
+    Session,
+    build_command,
+    extract_natives,
+    redact,
+    replace_vars,
+    split_args,
+)
 from gtnh_launcher.mc.library import Library, RuntimeContext
 from gtnh_launcher.mc.profile import load_profile
 from gtnh_launcher.util import Reporter
@@ -41,6 +52,45 @@ def _command(instance, ctx=LINUX, settings=None, session=SESSION):
 def test_split_args_handles_quotes_and_windows_paths():
     assert split_args('-XX:+UseG1GC  "-Dfoo=a b" -Dp=C:\\Users\\x') == ["-XX:+UseG1GC", "-Dfoo=a b", "-Dp=C:\\Users\\x"]
     assert split_args("") == []
+
+
+def test_split_args_groups_quotes_inside_a_word_and_keeps_empty_arguments():
+    assert split_args('-Dpath="C:\\Program Files\\x" "" --name "A  B"') == ["-Dpath=C:\\Program Files\\x", "", "--name", "A  B"]
+
+
+def test_redact_hides_the_token_and_the_session_id_but_not_short_values():
+    token = "abcdef123456"
+    line = f"Session ID is token:{token}:0123 and {token}"
+    assert redact(line, [token, f"token:{token}:0123"]) == "Session ID is <hidden> and <hidden>"
+    assert redact("a 0 b", ["0"]) == "a 0 b"  # the offline placeholder token must not blank out ordinary text
+
+
+def _python_command(tmp_path, script, secrets=()):
+    return LaunchCommand(args=[sys.executable, "-c", script], cwd=tmp_path, env=dict(os.environ), natives_dir=tmp_path, secrets=list(secrets))
+
+
+def test_game_output_never_shows_the_session_id(tmp_path):
+    # Minecraft 1.7.10 prints "(Session ID is token:<access token>:<uuid>)" into its own log
+    command = _python_command(tmp_path, "print('Setting user: Steve'); print('(Session ID is token:SECRET-TOKEN-1:abcd)')",
+                              ["SECRET-TOKEN-1", "token:SECRET-TOKEN-1:abcd"])  # fmt: skip
+    lines: list[str] = []
+    done = threading.Event()
+    log = tmp_path / "game.log"
+    GameProcess(command, lines.append, lambda _code: done.set(), log).start()
+    assert done.wait(30)
+    assert "Setting user: Steve" in lines and "(Session ID is <hidden>)" in lines
+    assert "SECRET-TOKEN-1" not in log.read_text(encoding="utf-8")
+
+
+def test_a_failing_output_sink_does_not_stall_the_game(tmp_path):
+    command = _python_command(tmp_path, "for i in range(3000): print('x' * 100)")  # more than a pipe buffer holds
+    done = threading.Event()
+
+    def broken_sink(_line: str) -> None:
+        raise RuntimeError("the console page is gone")
+
+    GameProcess(command, broken_sink, lambda _code: done.set()).start()
+    assert done.wait(30)  # the game must keep being drained, or it would block on a full pipe
 
 
 def test_replace_vars_leaves_unknown_tokens():

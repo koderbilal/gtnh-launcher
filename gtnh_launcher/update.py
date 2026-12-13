@@ -108,29 +108,39 @@ def detect_user_mods(
     old_version_id: Optional[str],
     target: GtnhVersion,
     variant: str,
+    old_variant: Optional[str] = None,
 ) -> tuple[list[str], bool]:
     """Return (user-added mods, whether a stock list was available).
 
-    The stock list is the old pack's mod set (read remotely via Range requests) plus the new pack's.
+    The stock list is the old pack's mod set plus the new pack's, both read remotely via Range requests. Without the
+    OLD pack's list the mods you added cannot be told from the ones that merely belong to the old version, so then
+    every mod is returned (and `known` is False) for the user to choose from.
     """
-    stock: set[str] = set()
-    known = False
     old = next((v for v in versions if v.id.lower() == (old_version_id or "").lower()), None)
-    for ver in (old, target):
-        url = ver.url_for(variant) if ver else None
-        names = remote_mod_files(url) if url else None
-        if names:
-            stock |= names
-            known = True
-    if old is None or not known:
+    old_url = old.url_for(old_variant or variant) if old else None
+    old_names = remote_mod_files(old_url) if old_url else None
+    if not old_names:
         return find_user_mods(minecraft_dir(old_instance), None), False
-    return find_user_mods(minecraft_dir(old_instance), stock), True
+    target_url = target.url_for(variant)
+    target_names = remote_mod_files(target_url) if target_url else None
+    return find_user_mods(minecraft_dir(old_instance), set(old_names) | set(target_names or ())), True
 
 
 def _walk_files(src: Path) -> list[Path]:
-    if src.is_file() or src.is_symlink():
+    """Every file below `src` (or `src` itself). Symbolic links are followed, so a world folder that is a link to
+    another disk is copied as the real folder; links that loop back are skipped."""
+    if not src.is_dir():
         return [src]
-    return [Path(d) / n for d, _, names in os.walk(src) for n in names]
+    files: list[Path] = []
+    seen: set[str] = set()
+    for dirpath, dirs, names in os.walk(src, followlinks=True):
+        real = os.path.realpath(dirpath)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        files += [Path(dirpath) / n for n in names]
+    return files
 
 
 def _copy_plan(plan: list[tuple[Path, Path]], reporter: Reporter) -> None:
@@ -142,7 +152,7 @@ def _copy_plan(plan: list[tuple[Path, Path]], reporter: Reporter) -> None:
             try:
                 size = f.stat().st_size
             except OSError:
-                size = 0
+                continue  # a broken link or an unreadable file: nothing to carry over
             work.append((f, target, size))
         if src.is_dir():
             dst.mkdir(parents=True, exist_ok=True)  # keep empty folders
@@ -152,16 +162,11 @@ def _copy_plan(plan: list[tuple[Path, Path]], reporter: Reporter) -> None:
     for f, target, size in work:
         reporter.check_cancel()
         target.parent.mkdir(parents=True, exist_ok=True)
-        if f.is_symlink():
-            if target.is_symlink() or target.exists():
-                target.unlink()
-            os.symlink(os.readlink(f), target)
-        else:
-            shutil.copyfile(f, target)
-            try:
-                shutil.copystat(f, target)
-            except OSError:
-                pass
+        shutil.copyfile(f, target)
+        try:
+            shutil.copystat(f, target)
+        except OSError:
+            pass
         done += size
         reporter.progress(bi("Veriler aktarılıyor", "Migrating data"), min(done / total, 1.0))
 
@@ -214,11 +219,13 @@ def update_instance(
     reporter.progress(bi("Veriler aktarılıyor", "Migrating data"), 0)
     try:
         migrate(old_instance, new_instance, opts, reporter)
-    except Exception:
+    except BaseException:
+        # Half-migrated saves are worse than none: drop the new instance so the old one stays the only copy.
+        shutil.rmtree(new_instance.path, ignore_errors=True)
         reporter.log(
             bi(
-                f"Aktarım yarıda kaldı; eski örnek dokunulmadan duruyor. Yeni örnek: {new_instance.path}",
-                f"Migration interrupted; the old instance is untouched. New instance: {new_instance.path}",
+                "Aktarım yarıda kaldı; yeni örnek silindi, eski örnek dokunulmadan duruyor.",
+                "Migration interrupted; the new instance was removed and the old one is untouched.",
             )
         )
         raise

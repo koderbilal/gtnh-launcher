@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 import tempfile
 import zipfile
@@ -175,7 +174,7 @@ def install_from_zip(
             "installed": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "settings": {},
         }
-        (staging / SETTINGS_FILE).write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        atomic_write_json(staging / SETTINGS_FILE, meta)  # replaces, never follows, an entry of that name from the zip
         update_cfg(staging / "instance.cfg", {"name": name})
         staging.rename(final)
     finally:

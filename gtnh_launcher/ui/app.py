@@ -283,24 +283,35 @@ class LauncherApp:
     def _pump(self) -> None:
         try:
             for _ in range(200):
-                ev = self._events.get_nowait()
-                kind = ev[0]
-                if kind == "log":
-                    self.log(ev[1])
-                elif kind == "progress":
-                    self.taskbar.update_progress(ev[1], ev[2])
-                elif kind == "result":
-                    _, cid, result, error = ev
-                    cb = self._callbacks.pop(cid, None)
-                    if cb:
-                        cb(result, error)
-                elif kind == "game_line":
-                    self.log(ev[1], game=True)
-                elif kind == "game_exit":
-                    self._game_exited(ev[1])
-        except queue.Empty:
-            pass
-        self.root.after(60, self._pump)
+                try:
+                    ev = self._events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle_event(ev)
+                except Exception:  # noqa: BLE001 - one failing callback must not stop the whole event loop
+                    self.root.report_callback_exception(*sys.exc_info())
+        finally:
+            try:
+                self.root.after(60, self._pump)
+            except tk.TclError:  # the window is already gone
+                pass
+
+    def _handle_event(self, ev: tuple) -> None:
+        kind = ev[0]
+        if kind == "log":
+            self.log(ev[1])
+        elif kind == "progress":
+            self.taskbar.update_progress(ev[1], ev[2])
+        elif kind == "result":
+            _, cid, result, error = ev
+            cb = self._callbacks.pop(cid, None)
+            if cb:
+                cb(result, error)
+        elif kind == "game_line":
+            self.log(ev[1], game=True)
+        elif kind == "game_exit":
+            self._game_exited(ev[1])
 
     def log(self, msg: str, game: bool = False) -> None:
         self.game_log.append(msg)
