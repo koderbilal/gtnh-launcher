@@ -1,0 +1,84 @@
+name: Build launcher
+description: Stamp the version, build the PyInstaller executables, smoke-test them and package everything into ./out
+
+inputs:
+  version:
+    description: Release tag such as v1.2.3 (use 0.0.0-ci for builds that are not releases)
+    required: true
+  client-id:
+    description: Azure application (client) ID baked in for Microsoft sign-in (optional)
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux prerequisites
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y xvfb
+
+    - name: Stamp the version
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        CLIENT_ID: ${{ inputs.client-id }}
+      run: python packaging/stamp_version.py "$VERSION" "$CLIENT_ID"
+
+    - name: Build the executables
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = "Windows" ]; then SEP=";"; ICON=(--icon packaging/icon.ico); else SEP=":"; ICON=(); fi
+        # PIL._tkinter_finder is imported dynamically by Pillow's ImageTk, so PyInstaller cannot see it.
+        COMMON=(--noconfirm --clean --onefile "${ICON[@]}" --hidden-import PIL._tkinter_finder
+                --add-data "gtnh_launcher/assets${SEP}gtnh_launcher/assets")
+        # The graphical build. On Linux the same binary also serves as the command line tool.
+        pyinstaller "${COMMON[@]}" --windowed --name GTNH-Launcher run_gtnh_launcher.py
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          # A windowed .exe has no console, so the command line interface gets its own console build.
+          pyinstaller "${COMMON[@]}" --console --name GTNH-Launcher-cli run_gtnh_launcher.py
+        fi
+
+    - name: Smoke-test the Linux binary
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        ./dist/GTNH-Launcher --version
+        xvfb-run -a ./dist/GTNH-Launcher selftest
+        xvfb-run -a ./dist/GTNH-Launcher --smoke-test "$PWD/smoke.txt" || { cat smoke.txt; exit 1; }
+        cat smoke.txt
+
+    - name: Smoke-test the Windows executables
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        ./dist/GTNH-Launcher-cli.exe --version
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        ./dist/GTNH-Launcher-cli.exe selftest
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        # The windowed build has no console: it reports through the result file.
+        $result = Join-Path $PWD "smoke.txt"
+        $proc = Start-Process -FilePath ./dist/GTNH-Launcher.exe -ArgumentList "--smoke-test", $result -Wait -PassThru
+        if (Test-Path $result) { Get-Content $result }
+        if ($proc.ExitCode -ne 0) { exit 1 }
+
+    - name: Package
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p out
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          cp dist/GTNH-Launcher.exe out/GTNH-Launcher-windows-x64.exe
+          cp dist/GTNH-Launcher-cli.exe out/GTNH-Launcher-cli-windows-x64.exe
+        else
+          # A tarball keeps the executable bit, which a bare download would lose.
+          mkdir -p pkg/GTNH-Launcher
+          cp dist/GTNH-Launcher pkg/GTNH-Launcher/GTNH-Launcher
+          cp packaging/icon.png pkg/GTNH-Launcher/gtnh-launcher.png
+          tar -czf out/GTNH-Launcher-linux-x64.tar.gz -C pkg GTNH-Launcher
+        fi
+        cd out
+        for f in *; do sha256sum "$f" > "$f.sha256"; done
+        ls -l

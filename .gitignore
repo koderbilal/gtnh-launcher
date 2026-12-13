@@ -1,8 +1,10 @@
 __pycache__/
 *.pyc
-build/
-dist/
-out/
-*.spec
+# anchored to the repository root: an unanchored "build/" would also hide .github/actions/build
+/build/
+/dist/
+/out/
+/pkg/
+/*.spec
 .pytest_cache/
 .venv/
